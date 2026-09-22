@@ -225,14 +225,18 @@ pub struct VortexSource {
     chunk_budget: ChunkBudget,
     /// The Vortex expression of each dynamic filter of the predicate, keyed by the filter.
     dynamic_filters: Arc<DashMap<DynamicFilterKey, DynamicFilterParts>>,
-    expression_converter: Arc<dyn ExpressionConverter>,
+    /// Custom expression converter; `None` means [`DefaultExpressionConverter`].
+    ///
+    /// Must stay optional so the wire codec can tell "default" apart from "a
+    /// converter the worker has to know about".
+    expression_converter: Option<Arc<dyn ExpressionConverter>>,
     pub(crate) vortex_reader_factory: Option<Arc<dyn VortexReaderFactory>>,
     pub(crate) ordered: bool,
     vx_metrics_registry: Arc<dyn MetricsRegistry>,
     scan_metrics: ScanMetrics,
     file_metadata_cache: Option<Arc<FileMetadataCache>>,
     /// Options controlling scan planning and execution behavior.
-    options: VortexTableOptions,
+    pub(crate) options: VortexTableOptions,
 }
 
 /// Per-store file caches shared across partitions and executions of a [`VortexSource`].
@@ -284,7 +288,7 @@ impl VortexSource {
         let full_schema = table_schema.table_schema();
         let indices = (0..full_schema.fields().len()).collect::<Vec<_>>();
         let projection = ProjectionExprs::from_indices(&indices, full_schema);
-        let expression_converter = Arc::new(DefaultExpressionConverter::new(session.clone()));
+
         // A V2 scan evaluates the dynamic filter conjuncts that Vortex cannot convert as residual
         // predicates, which execute in this session.
         register_residual_predicate(&session);
@@ -303,7 +307,7 @@ impl VortexSource {
             store_caches: Arc::new(DashMap::default()),
             chunk_budget: ChunkBudget::new(4 * get_available_parallelism().unwrap_or(1)),
             dynamic_filters: Arc::new(DashMap::default()),
-            expression_converter,
+            expression_converter: None,
             vortex_reader_factory: None,
             vx_metrics_registry,
             scan_metrics,
@@ -348,12 +352,32 @@ impl VortexSource {
     ///
     /// Override this when the default converter is insufficient for an engine
     /// integration or for a custom schema-adaptation strategy.
+    ///
+    /// Note that the default `VortexScanCodec` cannot carry a custom converter
+    /// across the wire: serializing such a source for a distributed scan fails
+    /// at encode time unless the codec was built with the same converter
+    /// instance via
+    /// [`crate::persistent::VortexScanCodec::with_expression_converter`].
     pub fn with_expression_converter(
         mut self,
         expr_converter: Arc<dyn ExpressionConverter>,
     ) -> Self {
-        self.expression_converter = expr_converter;
+        self.expression_converter = Some(expr_converter);
         self
+    }
+
+    /// The converter in effect: the custom one if set, else the default.
+    pub(crate) fn effective_expression_converter(&self) -> Arc<dyn ExpressionConverter> {
+        self.expression_converter
+            .clone()
+            .unwrap_or_else(|| Arc::new(DefaultExpressionConverter::new(self.session.clone())))
+    }
+
+    /// The converter configured via `with_expression_converter`, if any; used
+    /// by the wire codec to reject encoding sources it cannot faithfully
+    /// rebuild on a worker.
+    pub(crate) fn custom_expression_converter(&self) -> Option<&Arc<dyn ExpressionConverter>> {
+        self.expression_converter.as_ref()
     }
 
     /// Sets a custom factory for the underlying [`VortexReadAt`].
@@ -537,7 +561,7 @@ impl VortexSource {
             file_schemas: caches.file_schemas,
             dynamic_filters: Arc::clone(&self.dynamic_filters),
             has_output_ordering: !base_config.output_ordering.is_empty() || self.ordered,
-            expression_converter: Arc::clone(&self.expression_converter),
+            expression_converter: self.effective_expression_converter(),
             file_metadata_cache: self.file_metadata_cache.clone(),
             projection_pushdown: self.options.projection_pushdown,
             scan_concurrency: self.options.scan_concurrency,
@@ -728,7 +752,7 @@ impl FileSource for VortexSource {
                     dynamic.push(Arc::clone(&expr));
                     Ok(PushedDownPredicate::unsupported(expr))
                 } else if self
-                    .expression_converter
+                    .effective_expression_converter()
                     .try_convert(&expr, self.table_schema.table_schema())?
                     .is_some()
                 {

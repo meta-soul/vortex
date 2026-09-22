@@ -27,6 +27,8 @@ mod cache;
 mod format;
 pub mod metrics;
 mod opener;
+#[cfg(feature = "proto")]
+mod proto;
 mod pruning;
 pub mod reader;
 mod sink;
@@ -37,6 +39,8 @@ pub use access_plan::VortexAccessPlan;
 pub use format::VortexFormat;
 pub use format::VortexFormatFactory;
 pub use format::VortexTableOptions;
+#[cfg(feature = "proto")]
+pub use proto::VortexScanCodec;
 pub use sink::VortexSink;
 pub use source::VortexSource;
 
