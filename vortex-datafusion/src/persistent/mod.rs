@@ -31,6 +31,7 @@ mod opener;
 mod proto;
 mod pruning;
 pub mod reader;
+mod retained;
 mod sink;
 mod source;
 mod stream;

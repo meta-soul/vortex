@@ -41,6 +41,10 @@ use crate::layouts::row_idx::RowIdx;
 use crate::layouts::row_idx::RowIdxLayoutReader;
 use crate::scan::limit::RowLimit;
 use crate::scan::limit::ScanLimit;
+use crate::scan::memory::RetainFn;
+use crate::scan::memory::ScanMemoryPermit;
+use crate::scan::memory::ScanMemorySessionExt;
+use crate::scan::memory::spawn_scan_tasks;
 use crate::scan::metrics::ScanMetrics;
 use crate::scan::metrics::ScanUsage;
 use crate::scan::repeated_scan::RepeatedScan;
@@ -87,6 +91,9 @@ pub struct ScanBuilder<A> {
     metrics: Option<ScanMetrics>,
     /// Maximal number of rows to read after filtering.
     limit: Option<ScanLimit>,
+    /// Attaches a split's memory permit to its output; see
+    /// [`with_memory_retention`](Self::with_memory_retention).
+    retain_fn: Option<RetainFn<A>>,
     /// The row-offset assigned to the first row of the file. Used by the `row_idx` expression,
     /// but not by the scan [`Selection`] which remains relative.
     row_offset: u64,
@@ -115,6 +122,7 @@ impl ScanBuilder<ArrayRef> {
             map_fn: Arc::new(Ok),
             usage: None,
             metrics: None,
+            retain_fn: None,
             limit: None,
             row_offset: 0,
         }
@@ -264,6 +272,23 @@ impl<A: 'static + Send> ScanBuilder<A> {
         self
     }
 
+    /// Ties each split's [`ScanMemoryPermit`] to the split's output.
+    ///
+    /// Only applies when the session has a scan memory budget
+    /// ([`ScanMemorySessionExt::with_scan_memory_budget`]). Without it, a split's reservation
+    /// ends when the stream hands the output to the consumer; with it, `retain_fn` receives the
+    /// permit on the spawned task and makes it live as long as the output (for example by
+    /// re-sizing it to the output's measured size and having the output's buffers own it), so
+    /// output the consumer still holds keeps counting against the budget. The function is
+    /// dropped by [`map`](Self::map), since it is specific to the output type.
+    pub fn with_memory_retention(
+        mut self,
+        retain_fn: impl Fn(A, ScanMemoryPermit) -> VortexResult<A> + Send + Sync + 'static,
+    ) -> Self {
+        self.retain_fn = Some(Arc::new(retain_fn));
+        self
+    }
+
     /// Adds the resource usage of this scan to `usage`.
     ///
     /// The caller owns the scope. Share one value across scans to get the total of a partition or
@@ -355,6 +380,7 @@ impl<A: 'static + Send> ScanBuilder<A> {
             limit: self.limit,
             row_offset: self.row_offset,
             map_fn: Arc::new(move |a| old_map_fn(a).and_then(&map_fn)),
+            retain_fn: None,
         }
     }
 
@@ -487,14 +513,34 @@ impl<A: 'static + Send> Stream for LazyScanStream<A> {
         loop {
             match &mut self.state {
                 LazyScanState::Builder(builder) => {
-                    let builder = builder.take().vortex_expect("polled after completion");
+                    let mut builder = builder.take().vortex_expect("polled after completion");
+                    let ordered = builder.ordered;
+                    let concurrency = builder.concurrency.splits_in_flight();
                     let handle = builder.session.handle();
+                    let scan_handle = handle.clone();
+                    let budget = builder.session.scan_memory_budget();
+                    let retain_fn = builder.retain_fn.take();
                     // IMPORTANT: Building the stream can synchronously walk the layout and
                     // register I/O for every split. Keep it with preparation in this CPU
                     // task: poll_next must only wait for and poll an already-constructed stream.
                     // This also keeps construction errors on the Preparing -> Error path rather
                     // than running construction on the caller's executor.
-                    let task = handle.spawn_cpu(move || builder.prepare()?.execute_stream(None));
+                    let task = handle.spawn_cpu(move || {
+                        let scan = builder.prepare()?;
+                        if let Some(tasks) = scan.execute_sized(None)? {
+                            Ok(spawn_scan_tasks(
+                                tasks,
+                                scan_handle,
+                                ordered,
+                                concurrency,
+                                budget,
+                                scan.decoded_row_bytes(),
+                                retain_fn,
+                            ))
+                        } else {
+                            scan.execute_stream(None)
+                        }
+                    });
                     self.state = LazyScanState::Preparing(task);
                 }
                 LazyScanState::Preparing(task) => match ready!(Pin::new(task).poll(cx)) {

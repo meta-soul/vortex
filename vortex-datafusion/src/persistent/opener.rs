@@ -93,6 +93,7 @@ use crate::persistent::cache::is_cached_metadata_valid;
 use crate::persistent::pruning::FilePruner;
 use crate::persistent::pruning::FilePruningCache;
 use crate::persistent::reader::VortexReaderFactory;
+use crate::persistent::retained::retain_batch;
 use crate::persistent::stream::PrunableStream;
 use crate::v2::dynamic_filters::DynamicFilterParts;
 use crate::v2::dynamic_filters::convert_dynamic_filter;
@@ -644,6 +645,7 @@ impl FileOpener for VortexOpener {
                     .with_scan_metrics(scan_metrics)
                     .with_ordered(has_output_ordering)
                     .map(map_batch)
+                    .with_memory_retention(retain_batch)
                     .into_stream()
                     .map(StreamExt::boxed)
             }

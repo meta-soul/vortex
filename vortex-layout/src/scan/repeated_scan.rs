@@ -43,6 +43,8 @@ use crate::LayoutReaderRef;
 use crate::scan::filter::FilterExpr;
 use crate::scan::limit::RowLimit;
 use crate::scan::limit::ScanLimit;
+use crate::scan::memory::SizedTask;
+use crate::scan::memory::decoded_row_bytes;
 use crate::scan::metrics::ScanMetrics;
 use crate::scan::metrics::ScanRecorder;
 use crate::scan::metrics::ScanUsage;
@@ -367,6 +369,35 @@ impl<A: 'static + Send> RepeatedScan<A> {
 
         Ok(stop_on_error(arrays))
     }
+
+    /// Like [`Self::execute_stream`], but returns one task per split with the number of
+    /// rows it may produce. Returns `None` when the scan has a row limit: the limit path
+    /// builds tasks lazily, so there is no upfront per-split row count.
+    pub(crate) fn execute_sized(
+        &self,
+        row_range: Option<Range<u64>>,
+    ) -> VortexResult<Option<Vec<SizedTask<A>>>> {
+        if self.limit.is_some() {
+            return Ok(None);
+        }
+        self.check_row_range(row_range.as_ref())?;
+        let ctx = self.task_context();
+        if can_prune_file(&ctx)? {
+            return Ok(Some(Vec::new()));
+        }
+        let mut tasks = Vec::new();
+        for row_mask in self.split_masks(row_range) {
+            let rows = row_mask.mask().true_count() as u64;
+            let future = map_split(split_exec(&ctx, row_mask)?, &self.map_fn);
+            tasks.push(SizedTask { future, rows });
+        }
+        Ok(Some(tasks))
+    }
+
+    /// Estimated decoded bytes per row of this scan's projected arrays.
+    pub(crate) fn decoded_row_bytes(&self) -> usize {
+        decoded_row_bytes(&self.dtype)
+    }
 }
 
 /// This function returns `None` if the selection excludes every row in `range`.
@@ -460,7 +491,7 @@ pub(crate) struct SplitConcurrency {
 }
 
 impl SplitConcurrency {
-    fn splits_in_flight(self) -> usize {
+    pub(crate) fn splits_in_flight(self) -> usize {
         let scaled = self
             .per_worker
             .saturating_mul(get_available_parallelism().unwrap_or(1));
