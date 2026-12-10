@@ -364,6 +364,25 @@ fn ensure_extension_type_matches(
         return Ok(());
     }
 
+    // LakeSoul compatibility: JSON columns were written as plain UTF-8 before
+    // the Vortex JSON extension was registered, and later files carry the
+    // `vortex.json` dtype. The Arrow `arrow.json` marker is metadata-only in
+    // both cases, so accept either side over a JSON/UTF-8 storage dtype.
+    let is_arrow_json = |ext: FieldExtensionType<'_>| {
+        matches!(ext, FieldExtensionType::Named { name, .. } if name == "arrow.json")
+    };
+    let is_json_dtype = matches!(dtype, DType::Utf8(_))
+        || matches!(dtype, DType::Extension(ext) if ext.id().as_str() == "vortex.json");
+    let expected_is_json = is_arrow_json(expected) || expected == FieldExtensionType::Plain;
+    let actual_is_json = is_arrow_json(actual) || actual == FieldExtensionType::Plain;
+    if is_json_dtype
+        && expected_is_json
+        && actual_is_json
+        && (is_arrow_json(expected) || is_arrow_json(actual))
+    {
+        return Ok(());
+    }
+
     // An unknown extension name imports as plain storage. Require names on both fields so that
     // this fallback cannot treat an unknown extension as equivalent to a plain dtype.
     let both_named = matches!(
