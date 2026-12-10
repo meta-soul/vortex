@@ -361,7 +361,13 @@ impl PhysicalExtensionCodec for VortexScanCodec {
         // and cannot cross the wire. The shared spine never carries it, so a
         // worker without the codec-side adapter silently falls back to the
         // default and can fail or execute differently.
-        let custom_adapter_factory = config.expr_adapter_factory.as_ref();
+        // DF56's `FileScanConfig` proto serializer rejects a config that still
+        // carries an `expr_adapter_factory`. Strip it from the spine and let
+        // the payload's `requires_expr_adapter` flag re-attach the codec's
+        // instance on the worker.
+        let mut config = config.clone();
+        let expr_adapter_factory = config.expr_adapter_factory.take();
+        let custom_adapter_factory = expr_adapter_factory.as_ref();
         let requires_expr_adapter = custom_adapter_factory.is_some();
         if let Some(adapter_factory) = custom_adapter_factory
             && !self
@@ -378,12 +384,12 @@ impl PhysicalExtensionCodec for VortexScanCodec {
             );
         }
 
-        let base_conf = serialize_file_scan_config(config, self, proto_converter)?;
+        let base_conf = serialize_file_scan_config(&config, self, proto_converter)?;
         let vortex_predicate =
             encode_predicate(source.vortex_predicate.as_ref(), self, proto_converter)?;
         let full_predicate =
             encode_predicate(source.full_predicate.as_ref(), self, proto_converter)?;
-        let access_plans = encode_access_plans(config)?;
+        let access_plans = encode_access_plans(&config)?;
 
         let proto = VortexScanExecProto {
             base_conf: Some(base_conf),
@@ -731,12 +737,12 @@ mod tests {
         inner: DefaultExpressionConverter,
     }
     impl ExpressionConverter for TrackingConverter {
-        fn can_be_pushed_down(&self, expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
-            self.inner.can_be_pushed_down(expr, schema)
-        }
-
-        fn convert(&self, expr: &dyn PhysicalExpr) -> DFResult<vortex::expr::Expression> {
-            self.inner.convert(expr)
+        fn try_convert(
+            &self,
+            expr: &Arc<dyn PhysicalExpr>,
+            schema: &Schema,
+        ) -> DFResult<Option<vortex::expr::Expression>> {
+            self.inner.try_convert(expr, schema)
         }
 
         fn split_projection(
@@ -825,6 +831,7 @@ mod tests {
         ]));
 
         let options = VortexTableOptions {
+            scan_v2: false,
             footer_initial_read_size_bytes: 4096,
             projection_pushdown: true,
             predicate_pushdown: true,
@@ -1378,6 +1385,7 @@ mod tests {
             access_plans: vec![],
             requires_expression_converter: false,
             requires_expr_adapter: false,
+            scan_v2: false,
         };
 
         let options = decode_table_options(&proto)?;
@@ -1407,6 +1415,7 @@ mod tests {
             access_plans: vec![],
             requires_expression_converter: false,
             requires_expr_adapter: false,
+            scan_v2: false,
         };
 
         let options = decode_table_options(&proto)?;

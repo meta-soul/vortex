@@ -527,7 +527,11 @@ impl<A: 'static + Send> Stream for LazyScanStream<A> {
                     // than running construction on the caller's executor.
                     let task = handle.spawn_cpu(move || {
                         let scan = builder.prepare()?;
-                        if let Some(tasks) = scan.execute_sized(None)? {
+                        // The budgeted path sizes each split before spawning it. Without a
+                        // budget, keep the upstream stream: it stops on the first error.
+                        if budget.is_some()
+                            && let Some(tasks) = scan.execute_sized(None)?
+                        {
                             Ok(spawn_scan_tasks(
                                 tasks,
                                 scan_handle,
